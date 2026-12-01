@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod container;
 mod install;
+mod local;
 mod lyrics;
 mod model;
 #[cfg(target_os = "macos")]
@@ -306,7 +307,7 @@ async fn tui(cfg: Arc<Config>, http: reqwest::Client, force_setup: bool) -> Resu
             }
             #[cfg(target_os = "macos")]
             if let Some(media) = &media {
-                media.sync(&app.player, app.shuffle_enabled());
+                media.sync(&app.player, app.shuffle_enabled(), app.playing_local());
             }
         }
     }
@@ -314,6 +315,10 @@ async fn tui(cfg: Arc<Config>, http: reqwest::Client, force_setup: bool) -> Resu
 
     let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
+    // also catches volume changes made from other Spotify apps
+    if let Err(e) = config::save_volume(app.volume_to_save()) {
+        eprintln!("str: couldn't save the volume: {e:#}");
+    }
     connection.abort();
     let _ = connection.await;
     let stop_playback = async {

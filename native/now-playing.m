@@ -86,25 +86,37 @@ static void publish(void) {
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = metadata;
 }
 
+// On the main queue: show `data` as the cover if `url` is still the current one.
+static void applyCover(NSString *url, NSData *data) {
+    if (!data || ![url isEqualToString:coverURL] || !metadata) return;
+    NSImage *image = [[NSImage alloc] initWithData:data];
+    if (!image || image.size.width <= 0 || image.size.height <= 0) return;
+    artwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:image.size
+        requestHandler:^NSImage *(CGSize size) { return image; }];
+    metadata[MPMediaItemPropertyArtwork] = artwork;
+    publish();
+}
+
 static void updateCover(NSString *url) {
     if ((!url && !coverURL) || [url isEqualToString:coverURL]) return;
     [coverTask cancel];
     coverURL = [url copy];
     artwork = nil;
     NSURL *source = url ? [NSURL URLWithString:url] : nil;
-    if (!source || ![@[@"http", @"https"] containsObject:source.scheme.lowercaseString]) return;
+    NSString *scheme = source.scheme.lowercaseString;
+    if (source.isFileURL) {
+        // a local song's cover, saved by str
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSData *data = [NSData dataWithContentsOfURL:source];
+            dispatch_async(dispatch_get_main_queue(), ^{ applyCover(url, data); });
+        });
+        return;
+    }
+    if (!source || ![@[@"http", @"https"] containsObject:scheme]) return;
     coverTask = [[NSURLSession sharedSession] dataTaskWithURL:source
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (error || !data) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (![url isEqualToString:coverURL] || !metadata) return;
-            NSImage *image = [[NSImage alloc] initWithData:data];
-            if (!image || image.size.width <= 0 || image.size.height <= 0) return;
-            artwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:image.size
-                requestHandler:^NSImage *(CGSize size) { return image; }];
-            metadata[MPMediaItemPropertyArtwork] = artwork;
-            publish();
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ applyCover(url, data); });
     }];
     [coverTask resume];
 }

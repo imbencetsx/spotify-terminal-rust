@@ -48,6 +48,8 @@ pub struct Bridge {
     state: watch::Sender<Value>,
     writer: JoinHandle<()>,
     reader: JoinHandle<()>,
+    /// The last local cover handed over: its `local-art:` url and file url.
+    local_cover: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
 impl Bridge {
@@ -91,14 +93,32 @@ impl Bridge {
             state,
             writer,
             reader,
+            local_cover: std::sync::Mutex::new(None),
         })
     }
 
-    pub fn sync(&self, player: &Player, shuffle: bool) {
+    /// A cover url the helper can load: web covers as they are, a local
+    /// song's embedded cover as a cached file.
+    fn cover_url(&self, url: &str) -> Option<String> {
+        if !url.starts_with(crate::local::ART_PREFIX) {
+            return url.starts_with("http").then(|| url.to_owned());
+        }
+        let mut cached = self.local_cover.lock().ok()?;
+        if let Some((art, file)) = cached.as_ref()
+            && art == url
+        {
+            return file.clone();
+        }
+        let file = crate::local::cover_file(url).map(|path| crate::local::file_url(&path));
+        *cached = Some((url.to_owned(), file.clone()));
+        file
+    }
+
+    /// `local`: str is playing a local file itself, so Soloist's state
+    /// doesn't matter.
+    pub fn sync(&self, player: &Player, shuffle: bool, local: bool) {
         let item = player.item.as_ref().filter(|_| {
-            player.connected
-                && player.logged_in
-                && player.active
+            (local || (player.connected && player.logged_in && player.active))
                 && matches!(player.status.as_str(), "playing" | "buffering" | "paused")
         });
         let state = item.map_or_else(
@@ -108,7 +128,7 @@ impl Bridge {
                     "title": item.name,
                     "artist": item.sub,
                     "album": item.extra,
-                    "cover": item.image,
+                    "cover": item.image.as_deref().and_then(|url| self.cover_url(url)),
                     "duration": player.duration() as f64 / 1000.0,
                     "position": player.pos_ms as f64 / 1000.0,
                     "timestamp": player.pos_ts,
@@ -138,6 +158,7 @@ impl Bridge {
             state,
             mut writer,
             reader,
+            ..
         } = self;
         drop(state);
         if tokio::time::timeout(Duration::from_secs(1), &mut writer)

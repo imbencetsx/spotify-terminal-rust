@@ -11,6 +11,8 @@ pub enum Kind {
     Playlist,
     /// The user's "Liked Songs" collection (pseudo item on the home view).
     Liked,
+    /// The local files folder (pseudo item on the home view).
+    LocalFiles,
 }
 
 impl Kind {
@@ -22,6 +24,7 @@ impl Kind {
             Kind::Artist => "artist",
             Kind::Playlist => "list",
             Kind::Liked => "liked",
+            Kind::LocalFiles => "local",
         }
     }
 
@@ -30,7 +33,7 @@ impl Kind {
             Kind::Track | Kind::Episode => "track",
             Kind::Album => "album",
             Kind::Artist => "artist",
-            Kind::Playlist | Kind::Liked => "playlist",
+            Kind::Playlist | Kind::Liked | Kind::LocalFiles => "playlist",
         }
     }
 
@@ -39,12 +42,12 @@ impl Kind {
             Kind::Track | Kind::Episode => "songs",
             Kind::Album => "albums",
             Kind::Artist => "artists",
-            Kind::Playlist | Kind::Liked => "playlists",
+            Kind::Playlist | Kind::Liked | Kind::LocalFiles => "playlists",
         }
     }
 
     pub fn is_container(self) -> bool {
-        matches!(self, Kind::Album | Kind::Artist | Kind::Playlist | Kind::Liked)
+        matches!(self, Kind::Album | Kind::Artist | Kind::Playlist | Kind::Liked | Kind::LocalFiles)
     }
 
     pub fn from_entity_type(s: &str) -> Kind {
@@ -116,6 +119,8 @@ pub enum Source {
     Playlist(String),
     Artist(String),
     Liked,
+    /// The local files folder.
+    Local,
     Queue,
     /// Lyrics of whatever is playing.
     Lyrics,

@@ -72,6 +72,22 @@ fn in_container(cfg: &Config) -> bool {
     crate::install::find_bin(cfg).is_some_and(|b| crate::container::needed(&b))
 }
 
+/// A Soloist that was killed (or crashed) leaves its `ws.addr`/`ws.port`
+/// behind, which would make str wait on it forever. When its pid file says
+/// it's gone, remove them. Returns whether they were stale.
+fn clear_if_stale(cfg: &Config) -> bool {
+    let dir = cfg.soloist_data_dir();
+    let has_pid = std::fs::read_to_string(dir.join("soloist.pid")).is_ok_and(|p| !p.trim().is_empty());
+    // without a pid file there's no telling; leave it to whoever runs it
+    if !(has_pid || in_container(cfg)) || daemon_running(cfg) {
+        return false;
+    }
+    for f in ["ws.addr", "ws.port", "soloist.pid"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    true
+}
+
 /// Is a soloist (per its pid file) alive right now?
 pub fn daemon_running(cfg: &Config) -> bool {
     if in_container(cfg) {
@@ -99,11 +115,15 @@ pub fn daemon_running(cfg: &Config) -> bool {
 }
 
 /// Start Soloist in the background when the config has an API key.
-pub fn maybe_spawn(cfg: &Config) -> Result<Spawn> {
+/// `volume` is what Soloist starts at (0-100).
+pub fn maybe_spawn(cfg: &Config, volume: u8) -> Result<Spawn> {
     let Some(key) = cfg.soloist.api_key.as_deref() else {
         return Ok(Spawn::NotNeeded);
     };
-    if endpoint(cfg).is_some() || daemon_running(cfg) {
+    if cfg.soloist.ws.is_some() || daemon_running(cfg) {
+        return Ok(Spawn::NotNeeded);
+    }
+    if discover(&cfg.soloist_data_dir()).is_some() && !clear_if_stale(cfg) {
         return Ok(Spawn::NotNeeded);
     }
     let Some(bin) = crate::install::find_bin(cfg) else {
@@ -118,10 +138,11 @@ pub fn maybe_spawn(cfg: &Config) -> Result<Spawn> {
     std::fs::create_dir_all(config::cache_dir())?;
     let log = std::fs::File::create(log_path())?;
     let mut cmd = if container {
-        crate::container::command(&bin, name, key, &cfg.soloist_data_dir())?
+        crate::container::command(&bin, name, key, volume, &cfg.soloist_data_dir())?
     } else {
         let mut cmd = tokio::process::Command::new(&bin);
-        cmd.args(["-n", name, "-k", key, "--ws", "127.0.0.1:0"]);
+        cmd.args(["-n", name, "-k", key, "--ws", "127.0.0.1:0", "-i"])
+            .arg(volume.min(100).to_string());
         if let Some(d) = &cfg.soloist.data_dir {
             cmd.arg("-D").arg(d);
         }
@@ -661,7 +682,8 @@ pub async fn shutdown_child(mut child: tokio::process::Child) -> Result<()> {
             .stderr(std::process::Stdio::null())
             .status()
             .await;
-        if let Ok(status) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        // Soloist can take a moment to sign off; killing it leaves stale files
+        if let Ok(status) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
             status?;
             return Ok(());
         }
@@ -831,6 +853,33 @@ mod tests {
         });
         previous(&addr.to_string()).await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn stale_discovery_files_are_cleared() {
+        let d = std::env::temp_dir().join(format!("str-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = Config::default();
+        cfg.soloist.data_dir = Some(d.clone());
+        cfg.soloist.bin = Some("/usr/bin/true".into());
+        let write = |pid: &str| {
+            std::fs::write(d.join("ws.addr"), "127.0.0.1\n").unwrap();
+            std::fs::write(d.join("ws.port"), "54837\n").unwrap();
+            std::fs::write(d.join("soloist.pid"), pid).unwrap();
+        };
+        // a Soloist that's still running is left alone
+        write(&std::process::id().to_string());
+        assert!(!clear_if_stale(&cfg));
+        assert!(discover(&d).is_some());
+        // one that's gone isn't
+        write("999999");
+        assert!(clear_if_stale(&cfg));
+        assert!(discover(&d).is_none() && !d.join("soloist.pid").exists());
+        // no pid file: no telling, so leave it
+        std::fs::write(d.join("ws.addr"), "127.0.0.1\n").unwrap();
+        std::fs::write(d.join("ws.port"), "54837\n").unwrap();
+        assert!(!clear_if_stale(&cfg));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -12,9 +12,11 @@ dirs = "7"
 futures-util = "0.3"
 getrandom = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+lofty = "0.25.5"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 ratatui-image = { version = "11.1", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "form", "query"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4", "symphonia-alac", "symphonia-aiff"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"

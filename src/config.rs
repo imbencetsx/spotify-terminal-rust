@@ -55,6 +55,8 @@ pub struct Config {
     /// Publish playback state and controls to macOS Now Playing.
     pub now_playing: Option<bool>,
     pub playlist_sort: PlaylistSort,
+    /// Folder with your local music, like Spotify's Local Files.
+    pub local_files: Option<String>,
     pub soloist: SoloistCfg,
 }
 
@@ -96,6 +98,9 @@ pub const TEMPLATE: &str = r#"# str — config
 # now_playing = true
 # Home playlist order: spotify | name | tracks
 # playlist_sort = "spotify"
+# Your local music folder, like Spotify's Local Files. str plays the local
+# songs in your playlists from here. (Or use :local <path> in the app.)
+# local_files = "~/Music/Local"
 
 [soloist]
 # 2. Playback goes through Spotify Soloist's WebSocket API.
@@ -130,6 +135,28 @@ pub fn load_playlist_pins() -> Result<Vec<crate::model::Item>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e).context("reading playlist pins"),
     }
+}
+
+/// The volume str had when you last used it (100% the first time).
+pub fn load_volume() -> u8 {
+    if cfg!(test) {
+        return 100; // tests never touch your real settings
+    }
+    std::fs::read_to_string(dir().join("volume"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map_or(100, |v| v.min(100))
+}
+
+pub fn save_volume(volume: u8) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let dir = dir();
+    std::fs::create_dir_all(&dir)?;
+    let temp = dir.join(format!("volume.{}.tmp", std::process::id()));
+    std::fs::write(&temp, format!("{}\n", volume.min(100))).context("writing the volume")?;
+    std::fs::rename(&temp, dir.join("volume")).context("saving the volume")
 }
 
 pub fn save_playlist_pins(pins: &[crate::model::Item]) -> Result<()> {

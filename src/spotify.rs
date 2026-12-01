@@ -80,7 +80,7 @@ impl Api {
             Source::Playlist(id) => self.playlist(id, offset).await,
             Source::Artist(id) => self.artist(id, offset).await,
             Source::Liked => self.liked(offset).await,
-            Source::Queue | Source::Lyrics => Ok(Page::default()),
+            Source::Queue | Source::Lyrics | Source::Local => Ok(Page::default()),
         }
     }
 
@@ -194,18 +194,29 @@ impl Api {
     }
 
     async fn home(&self, offset: usize) -> Result<Page> {
-        let v = self
-            .get(
-                "/me/playlists",
-                &[("limit", PAGE.to_string()), ("offset", offset.to_string())],
-            )
-            .await?;
+        let q = [("limit", PAGE.to_string()), ("offset", offset.to_string())];
+        let tq = [("limit", "1".to_string())];
+        let (playlists_res, albums_res, tracks_res) = if offset == 0 {
+            let (p, a, t) = tokio::join!(
+                self.get("/me/playlists", &q),
+                self.get("/me/albums", &q),
+                self.get("/me/tracks", &tq),
+            );
+            (p, a, Some(t))
+        } else {
+            let (p, a) = tokio::join!(
+                self.get("/me/playlists", &q),
+                self.get("/me/albums", &q),
+            );
+            (p, a, None)
+        };
+        let v = playlists_res?;
         let raw = v["items"].as_array().cloned().unwrap_or_default();
         let mut items = Vec::new();
         if offset == 0 {
             let mut liked = Item::new(Kind::Liked, "", "Liked Songs");
             liked.sub = "your library".into();
-            if let Ok(t) = self.get("/me/tracks", &[("limit", "1".to_string())]).await
+            if let Some(Ok(t)) = tracks_res
                 && let Some(n) = t["total"].as_u64()
             {
                 liked.extra = format!("{n} songs");
@@ -213,9 +224,15 @@ impl Api {
             items.push(liked);
         }
         items.extend(raw.iter().filter_map(playlist));
+        let mut has_next = v["next"].is_string();
+        if let Ok(av) = albums_res {
+            let raw_albums = av["items"].as_array().cloned().unwrap_or_default();
+            items.extend(raw_albums.iter().filter_map(saved_album));
+            has_next |= av["next"].is_string();
+        }
         Ok(Page {
             items,
-            next: v["next"].is_string().then(|| offset + raw.len()),
+            next: has_next.then(|| offset + PAGE),
             header: None,
             note: None,
         })
@@ -328,6 +345,11 @@ fn track(v: &Value, album_ctx: Option<&Item>) -> Option<Item> {
     Some(it)
 }
 
+fn saved_album(e: &Value) -> Option<Item> {
+    let al = e.get("album").filter(|x| x.is_object()).unwrap_or(e);
+    album(al)
+}
+
 fn album(v: &Value) -> Option<Item> {
     let uri = v["uri"].as_str().filter(|u| !u.is_empty())?;
     let mut it = Item::new(Kind::Album, uri, s(v, "name"));
@@ -406,5 +428,26 @@ mod tests {
     #[test]
     fn skips_null_playlists() {
         assert!(playlist(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn parses_saved_album_entry() {
+        let entry = json!({
+            "added_at": "2024-01-01T00:00:00Z",
+            "album": {
+                "uri": "spotify:album:123",
+                "name": "Bully",
+                "artists": [{"name": "Ye"}],
+                "release_date": "2025-01-01",
+                "total_tracks": 12,
+                "album_type": "album",
+                "images": []
+            }
+        });
+        let item = saved_album(&entry).expect("saved album should parse");
+        assert_eq!(item.kind, Kind::Album);
+        assert_eq!(item.name, "Bully");
+        assert_eq!(item.sub, "Ye");
+        assert_eq!(item.extra, "2025 · 12 songs");
     }
 }

@@ -46,15 +46,17 @@ pub enum Msg {
     StartSoloist,
     Login(Result<crate::auth::Token, String>),
     Lyrics { uri: String, state: crate::lyrics::State },
+    LocalScanned(Result<Arc<crate::local::Library>, String>),
+    Local(crate::local::Event),
     #[cfg(target_os = "macos")]
     Media(crate::now_playing::Action),
 }
 
 /// The setup screen: paste credentials, save them to config.toml, log in.
 pub struct Setup {
-    /// client id, soloist api key, device name
-    pub fields: [Input; 3],
-    /// 0..3 = fields, 3 = save, 4 = cancel
+    /// client id, soloist api key, device name, local files folder
+    pub fields: [Input; SETUP_FIELDS],
+    /// 0..SETUP_FIELDS = fields, then save, then cancel
     pub focus: usize,
     pub stage: SetupStage,
     pub reveal: bool,
@@ -66,7 +68,10 @@ pub enum SetupStage {
     Error(String),
 }
 
-pub const SETUP_LABELS: [&str; 3] = ["client id", "api key", "device name"];
+pub const SETUP_FIELDS: usize = 4;
+pub const SETUP_SAVE: usize = SETUP_FIELDS;
+pub const SETUP_CANCEL: usize = SETUP_FIELDS + 1;
+pub const SETUP_LABELS: [&str; SETUP_FIELDS] = ["client id", "api key", "device name", "local files"];
 
 impl Setup {
     pub fn looks_like_client_id(s: &str) -> bool {
@@ -222,6 +227,9 @@ pub enum Hit {
     QueueClear,
 }
 
+/// How close to its end a song counts as finishing.
+const SONG_END_SLACK_MS: u64 = 10_000;
+
 struct PlaybackContext {
     id: u64,
     source: Source,
@@ -287,6 +295,15 @@ impl PlaybackHistory {
     }
 }
 
+/// A local file str is playing in place of Soloist.
+struct LocalNow {
+    /// Matches the local player's events to this song.
+    id: u64,
+    item: Item,
+    path: std::path::PathBuf,
+    since: Instant,
+}
+
 struct ManualAdvance {
     since: Instant,
     expected_uri: Option<String>,
@@ -316,7 +333,13 @@ pub struct App {
     history: PlaybackHistory,
     queue_retry_blocked: bool,
     manual_advance: Option<ManualAdvance>,
+    /// The local files folder, once scanned.
+    local: Option<Arc<crate::local::Library>>,
+    local_engine: Option<crate::local::Engine>,
+    local_now: Option<LocalNow>,
     pub soloist_child: Option<tokio::process::Child>,
+    /// `:stop` was used: don't bring Soloist back on our own.
+    soloist_stopped: bool,
     pub views: Vec<View>,
     home_items: Vec<Item>,
     playlist_pins: Vec<Item>,
@@ -327,6 +350,8 @@ pub struct App {
     last_search: String,
     pub msg: Option<(String, bool, Instant)>,
     pub help: bool,
+    /// `f`: nothing but the player on screen.
+    pub fullscreen: bool,
     pub quit: bool,
     pub setup: Option<Setup>,
     /// Download progress while installing soloist.
@@ -368,6 +393,8 @@ pub struct App {
     last_click: Option<(Instant, u16, u16)>,
     pending_g: bool,
     muted_from: Option<u8>,
+    /// The saved volume, applied to Soloist once it's logged in.
+    restore_volume: Option<u8>,
     next_id: u64,
 }
 
@@ -398,7 +425,11 @@ impl App {
             history: PlaybackHistory::default(),
             queue_retry_blocked: false,
             manual_advance: None,
+            local: None,
+            local_engine: None,
+            local_now: None,
             soloist_child: None,
+            soloist_stopped: false,
             views: Vec::new(),
             home_items: Vec::new(),
             playlist_pins: Vec::new(),
@@ -409,6 +440,7 @@ impl App {
             last_search: String::new(),
             msg: None,
             help: false,
+            fullscreen: false,
             quit: false,
             setup: None,
             installing: None,
@@ -438,14 +470,33 @@ impl App {
             last_click: None,
             pending_g: false,
             muted_from: None,
+            restore_volume: None,
             next_id: 1,
         };
         match crate::config::load_playlist_pins() {
             Ok(pins) => app.playlist_pins = pins,
             Err(e) => app.error(format!("{e:#}")),
         }
+        let volume = crate::config::load_volume();
+        app.player.volume = volume;
+        app.restore_volume = Some(volume);
         app.go_home();
+        app.scan_local();
         app
+    }
+
+    /// The volume to remember: the one before muting, if muted, and the
+    /// saved one until Soloist has taken it.
+    pub fn volume_to_save(&self) -> u8 {
+        self.muted_from
+            .or(self.restore_volume)
+            .unwrap_or(self.player.volume)
+    }
+
+    fn save_volume(&mut self) {
+        if let Err(e) = crate::config::save_volume(self.volume_to_save()) {
+            self.error(format!("Couldn’t save the volume: {e:#}"));
+        }
     }
 
     pub fn view(&self) -> &View {
@@ -483,6 +534,10 @@ impl App {
     }
 
     fn load(&mut self, idx: usize, offset: usize) {
+        if self.views[idx].source == Source::Local {
+            self.fill_local_view(idx);
+            return;
+        }
         if self.api.is_none() || matches!(self.views[idx].source, Source::Queue | Source::Lyrics) {
             return;
         }
@@ -501,6 +556,91 @@ impl App {
         });
     }
 
+    fn fill_local_view(&mut self, idx: usize) {
+        let lib = self.local.clone();
+        let v = &mut self.views[idx];
+        v.loading = false;
+        v.next = None;
+        match lib {
+            Some(lib) => {
+                v.items = lib.tracks.iter().map(|t| t.item(None)).collect();
+                v.header = Some(lib.collection_item());
+                v.note = lib.tracks.is_empty().then(|| "No songs in your local files folder yet.".into());
+            }
+            None => {
+                v.items.clear();
+                v.note = Some("Set your local files folder with :local <path> or in setup (S).".into());
+            }
+        }
+        v.sel = v.sel.min(v.items.len().saturating_sub(1));
+    }
+
+    // ------------------------------------------------------- local files --
+
+    /// Scan the configured local files folder in the background.
+    fn scan_local(&mut self) {
+        let Some(path) = self.cfg.local_files.clone().filter(|p| !p.trim().is_empty()) else {
+            self.local = None;
+            self.refresh_local_views();
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::local::scan(&crate::local::expand(path.trim()))
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::LocalScanned(result));
+        });
+    }
+
+    fn refresh_local_views(&mut self) {
+        for i in 0..self.views.len() {
+            if self.views[i].source == Source::Local {
+                self.fill_local_view(i);
+            }
+        }
+        if let Some(i) = self.views.iter().position(|v| v.source == Source::Home) {
+            let mut items = std::mem::take(&mut self.views[i].items);
+            self.add_local_entry(&mut items);
+            self.views[i].items = items;
+        }
+    }
+
+    pub fn playing_local(&self) -> bool {
+        self.local_now.is_some()
+    }
+
+    /// Songs in the local files folder, once it's been scanned.
+    pub fn local_song_count(&self) -> Option<usize> {
+        self.local.as_ref().map(|lib| lib.tracks.len())
+    }
+
+    /// `:local <path>`: set (or with no path, show) the local files folder.
+    fn set_local_folder(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            match (&self.cfg.local_files, self.local_song_count()) {
+                (Some(p), Some(n)) => self.info(format!("Local files: {p} ({n} songs)")),
+                (Some(p), None) => self.info(format!("Local files: {p}")),
+                (None, _) => self.info("No local files folder — set one with :local <path>"),
+            }
+            return;
+        }
+        let dir = crate::local::expand(arg);
+        if !dir.is_dir() {
+            self.error(format!("{} isn't a folder", dir.display()));
+            return;
+        }
+        match crate::config::save_values(&[(None, "local_files", Some(arg))]) {
+            Ok(()) => {
+                Arc::make_mut(&mut self.cfg).local_files = Some(arg.to_string());
+                self.info(format!("Scanning {arg}…"));
+                self.scan_local();
+            }
+            Err(e) => self.error(format!("Couldn’t save the local files folder: {e:#}")),
+        }
+    }
+
     fn view_by_id(&mut self, id: u64) -> Option<&mut View> {
         self.views.iter_mut().find(|v| v.id == id)
     }
@@ -517,10 +657,20 @@ impl App {
     }
 
     pub fn go_home(&mut self) {
-        let mut v = self.new_view("Playlists", Source::Home);
+        let mut v = self.new_view("Library", Source::Home);
         self.home_items.clear();
         v.items = self.playlist_pins.clone();
+        self.add_local_entry(&mut v.items);
         self.replace_root(v);
+    }
+
+    /// "Local Files" goes right after Liked Songs (or first).
+    fn add_local_entry(&self, items: &mut Vec<Item>) {
+        items.retain(|item| item.kind != Kind::LocalFiles);
+        if let Some(lib) = &self.local {
+            let at = items.iter().position(|i| i.kind == Kind::Liked).map_or(0, |i| i + 1);
+            items.insert(at, lib.collection_item());
+        }
     }
 
     pub fn playlist_pinned(&self, uri: &str) -> bool {
@@ -537,7 +687,12 @@ impl App {
                 (item.kind != Kind::Liked, item.name.to_lowercase())
             }),
             PlaylistSort::Tracks => unpinned.sort_by_cached_key(|item| {
-                let count = item.extra.strip_suffix(" songs").and_then(|n| n.parse::<u64>().ok());
+                let count = item
+                    .extra
+                    .rsplit(" · ")
+                    .next()
+                    .and_then(|s| s.strip_suffix(" songs"))
+                    .and_then(|n| n.parse::<u64>().ok());
                 (item.kind != Kind::Liked, Reverse(count), item.name.to_lowercase())
             }),
         }
@@ -553,6 +708,8 @@ impl App {
             .chain(unpinned)
             .cloned()
             .collect::<Vec<_>>();
+        let mut items = items;
+        self.add_local_entry(&mut items);
         if let Some(view) = self
             .views
             .iter_mut()
@@ -605,15 +762,15 @@ impl App {
             .view()
             .header
             .as_ref()
-            .filter(|item| item.kind == Kind::Playlist)
+            .filter(|item| matches!(item.kind, Kind::Playlist | Kind::Album))
             .or_else(|| {
                 self.view()
                     .selected()
-                    .filter(|item| item.kind == Kind::Playlist)
+                    .filter(|item| matches!(item.kind, Kind::Playlist | Kind::Album))
             })
             .cloned()
         else {
-            self.info("Select or open a playlist to pin it");
+            self.info("Select or open a playlist or album to pin it");
             return;
         };
         let result = (|| {
@@ -661,8 +818,17 @@ impl App {
         if !self.views.iter().any(|view| view.source == Source::Queue) {
             return;
         }
-        let upcoming = self.context.as_ref().map_or_else(
-            || self.player.queue.clone(),
+        let upcoming: Vec<Item> = self.context.as_ref().map_or_else(
+            // Soloist lists some songs before it has their details; skip
+            // those rather than showing blank rows.
+            || {
+                self.player
+                    .queue
+                    .iter()
+                    .filter(|item| !item.name.is_empty())
+                    .cloned()
+                    .collect()
+            },
             |context| {
                 context
                     .upcoming
@@ -765,9 +931,8 @@ impl App {
         if self.queue_start.is_some() {
             return false;
         }
-        self.ensure_active();
         self.shuffle_preference = Some(self.shuffle_enabled());
-        if !self.send("play", json!({ "uri": track.uri })) {
+        if !self.send_play(&track.uri) {
             return false;
         }
         self.seed_playback_history();
@@ -810,6 +975,13 @@ impl App {
             Kind::Playlist => Source::Playlist(it.id.clone()),
             Kind::Artist => Source::Artist(it.id.clone()),
             Kind::Liked => Source::Liked,
+            Kind::LocalFiles => {
+                let mut v = self.new_view(it.name.clone(), Source::Local);
+                v.header = Some(it.clone());
+                v.focus = focus;
+                self.push(v);
+                return;
+            }
             Kind::Track | Kind::Episode => match &it.album_uri {
                 Some(a) if a.starts_with("spotify:album:") => {
                     let al = Item::new(Kind::Album, a.clone(), it.extra.clone());
@@ -947,19 +1119,158 @@ impl App {
         }
     }
 
-    fn play_uri(&mut self, uri: &str) -> bool {
+    /// The local file a uri plays, if any: a song from the local files
+    /// folder, or a playlist's local song that matches one there.
+    fn local_track(&self, uri: &str) -> Option<crate::local::Track> {
+        self.local.as_ref()?.resolve(uri).cloned()
+    }
+
+    /// Can str play this at all? (A playlist's local song needs a match.)
+    fn playable(&self, uri: &str) -> bool {
+        !uri.starts_with("spotify:local:") || self.local_track(uri).is_some()
+    }
+
+    /// Start one song: local songs on str's own player, the rest on Soloist.
+    fn send_play(&mut self, uri: &str) -> bool {
+        if let Some(track) = self.local_track(uri) {
+            self.play_local(track, uri);
+            return true;
+        }
+        if uri.starts_with("spotify:local:") {
+            self.error(if self.local.is_some() {
+                "That local song isn’t in your local files folder"
+            } else {
+                "Set your local files folder to play local songs (:local <path>)"
+            });
+            return false;
+        }
         self.ensure_active();
+        if !self.send("play", json!({ "uri": uri })) {
+            return false;
+        }
+        self.stop_local();
+        true
+    }
+
+    fn play_local(&mut self, track: crate::local::Track, uri: &str) {
+        if self.local_now.is_none() && self.player.connected && self.player.playing() {
+            // Soloist sits paused while a local file plays
+            let _ = self.ws.send(soloist::Request::Send(soloist::command("pause", Value::Null)));
+        }
+        let tx = self.tx.clone();
+        let engine = self.local_engine.get_or_insert_with(|| {
+            crate::local::Engine::start(move |event| {
+                let _ = tx.send(Msg::Local(event));
+            })
+        });
+        self.next_id += 1;
+        let id = self.next_id;
+        engine.send(crate::local::Cmd::Volume(self.player.volume));
+        engine.send(crate::local::Cmd::Play { id, path: track.path.clone() });
+        self.local_now = Some(LocalNow {
+            id,
+            item: track.item(Some(uri)),
+            path: track.path,
+            since: Instant::now(),
+        });
+    }
+
+    fn stop_local(&mut self) {
+        if self.local_now.take().is_some()
+            && let Some(engine) = &self.local_engine
+        {
+            engine.send(crate::local::Cmd::Stop);
+        }
+    }
+
+    fn local_cmd(&self, cmd: crate::local::Cmd) {
+        if let Some(engine) = &self.local_engine {
+            engine.send(cmd);
+        }
+    }
+
+    /// Turn the local player's reports into the events Soloist sends, so the
+    /// queue, history and player work the same for local songs.
+    fn on_local_event(&mut self, event: crate::local::Event) {
+        use crate::local::Event;
+        let Some(now) = &mut self.local_now else { return };
+        let id = match &event {
+            Event::Started { id, .. }
+            | Event::Position { id, .. }
+            | Event::Ended { id }
+            | Event::Failed { id, .. } => *id,
+        };
+        if id != now.id {
+            return;
+        }
+        let position = |ms: u64, playing: bool| {
+            json!({
+                "type": "position_sync",
+                "position": {
+                    "position_ms": ms,
+                    "timestamp_ms": crate::model::now_ms(),
+                    "speed": if playing { 1.0 } else { 0.0 },
+                },
+            })
+        };
+        match event {
+            Event::Started { duration_ms, .. } => {
+                if now.item.duration_ms.is_none() {
+                    now.item.duration_ms = duration_ms;
+                }
+                let item = soloist_envelope(&now.item);
+                self.on_player_event(json!({ "type": "track_changed", "item": item }));
+                self.on_player_event(json!({ "type": "playback_changed", "status": "playing" }));
+                self.on_player_event(position(0, true));
+            }
+            Event::Position { ms, playing, .. } => {
+                let status = if playing { "playing" } else { "paused" };
+                if self.player.status != status {
+                    self.on_player_event(json!({ "type": "playback_changed", "status": status }));
+                }
+                self.on_player_event(position(ms, playing));
+            }
+            Event::Ended { .. } => {
+                if self.player.repeat == Repeat::Track {
+                    let path = now.path.clone();
+                    self.local_cmd(crate::local::Cmd::Play { id, path });
+                    return;
+                }
+                let end = self.player.duration().max(self.player.position());
+                let unknown_length = self.player.duration() == 0;
+                self.on_player_event(position(end, false));
+                self.on_player_event(json!({ "type": "playback_changed", "status": "stopped" }));
+                if unknown_length && self.queue_start.is_none() && self.can_auto_advance() {
+                    self.advance_followup();
+                }
+            }
+            Event::Failed { error, .. } => {
+                let name = now.item.name.clone();
+                self.local_now = None;
+                self.restore_queue_start();
+                self.player.status = "stopped".into();
+                self.error(format!("Couldn’t play {name}: {error}"));
+            }
+        }
+    }
+
+    fn play_uri(&mut self, uri: &str) -> bool {
         let shuffle = self.shuffle_enabled();
         let collection = uri.starts_with("spotify:album:") || uri.starts_with("spotify:playlist:");
-        let request = if collection {
-            soloist::Request::PlayCollection {
+        let started = if collection {
+            self.ensure_active();
+            let request = soloist::Request::PlayCollection {
                 uri: uri.to_owned(),
                 shuffle,
+            };
+            self.request(request) && {
+                self.stop_local();
+                true
             }
         } else {
-            soloist::Request::Send(soloist::command("play", json!({ "uri": uri })))
+            self.send_play(uri)
         };
-        if !self.request(request) {
+        if !started {
             return false;
         }
         self.shuffle_preference = Some(shuffle);
@@ -989,6 +1300,16 @@ impl App {
             self.advance_followup();
             return;
         }
+        if let Some(now) = &self.local_now {
+            if playing && self.player.status == "stopped" {
+                // ended with nothing after it: play it again
+                let (id, path) = (now.id, now.path.clone());
+                self.local_cmd(crate::local::Cmd::Play { id, path });
+            } else {
+                self.local_cmd(if playing { crate::local::Cmd::Resume } else { crate::local::Cmd::Pause });
+            }
+            return;
+        }
         self.ensure_active();
         self.send(if playing { "play" } else { "pause" }, Value::Null);
     }
@@ -999,6 +1320,12 @@ impl App {
             return;
         }
         if !self.advance_followup() {
+            if self.local_now.is_some() {
+                // nothing after this local song
+                self.local_cmd(crate::local::Cmd::Pause);
+                self.info("Nothing more to play");
+                return;
+            }
             self.context = None;
             self.refresh_queue_views();
             self.mark_manual_advance(None);
@@ -1017,9 +1344,28 @@ impl App {
             );
             return true;
         }
+        // local songs with no file to play are skipped, like Spotify does
+        let before = self.queued.len();
+        while self.queued.first().is_some_and(|item| !self.playable(&item.uri)) {
+            self.queued.remove(0);
+        }
+        if self.queued.len() != before {
+            self.refresh_queue_views();
+        }
         if !self.queued.is_empty() {
             self.start_queued(0);
             return true;
+        }
+        if let Some(local) = self.local.clone()
+            && let Some(context) = self.context.as_mut()
+        {
+            let missing = |i: &usize| {
+                let uri = &context.tracks[*i].uri;
+                uri.starts_with("spotify:local:") && local.resolve(uri).is_none()
+            };
+            let skipped: Vec<usize> = context.upcoming.iter().copied().take_while(missing).collect();
+            context.upcoming.drain(..skipped.len());
+            context.played.extend(skipped);
         }
         let shuffle = self.shuffle_enabled();
         let Some(context) = self.context.as_mut() else {
@@ -1055,7 +1401,7 @@ impl App {
             self.deferred_skip = self.deferred_skip.saturating_sub(1);
             return;
         }
-        if !self.player.connected {
+        if !self.player.connected && self.local.is_none() {
             self.error("soloist not connected");
         } else if let Some(previous) = self.history.previous.last().cloned() {
             self.start_followup(previous, TrackOrigin::HistoryBack);
@@ -1125,6 +1471,12 @@ impl App {
     fn volume(&mut self, v: i32) {
         let v = v.clamp(0, 100) as u8;
         self.player.volume = v;
+        self.restore_volume = None;
+        self.save_volume();
+        self.local_cmd(crate::local::Cmd::Volume(v));
+        if self.local_now.is_some() && !self.player.connected {
+            return;
+        }
         self.send("set_volume", json!({ "volume": v }));
     }
 
@@ -1138,6 +1490,10 @@ impl App {
         };
         self.player.pos_ms = ms;
         self.player.pos_ts = crate::model::now_ms();
+        if self.local_now.is_some() {
+            self.local_cmd(crate::local::Cmd::Seek(ms));
+            return;
+        }
         self.send("seek", json!({ "position_ms": ms }));
     }
 
@@ -1180,7 +1536,7 @@ impl App {
             Kind::Track | Kind::Episode => {
                 if matches!(
                     v.source,
-                    Source::Album(_) | Source::Playlist(_) | Source::Liked
+                    Source::Album(_) | Source::Playlist(_) | Source::Liked | Source::Local
                 ) {
                     self.play_context(sel);
                 } else if self.play_uri(&it.uri) {
@@ -1192,7 +1548,7 @@ impl App {
                     self.info(format!("▶ {}", it.name));
                 }
             }
-            Kind::Artist | Kind::Liked => self.open(&it, None),
+            Kind::Artist | Kind::Liked | Kind::LocalFiles => self.open(&it, None),
         }
     }
 
@@ -1256,8 +1612,10 @@ impl App {
         }) else {
             return;
         };
-        if matches!(self.view().source, Source::Album(_) | Source::Playlist(_) | Source::Liked)
-            && !self.view().items.is_empty()
+        if matches!(
+            self.view().source,
+            Source::Album(_) | Source::Playlist(_) | Source::Liked | Source::Local
+        ) && !self.view().items.is_empty()
         {
             let len = self.view().items.len();
             let index = if self.shuffle_enabled() {
@@ -1289,6 +1647,14 @@ impl App {
                 self.queued.push(it);
                 self.refresh_queue_views();
             }
+            Kind::LocalFiles => match self.local.clone() {
+                Some(lib) => {
+                    self.queued.extend(lib.tracks.iter().map(|t| t.item(None)));
+                    self.refresh_queue_views();
+                    self.info(format!("+ queued {} local songs", lib.tracks.len()));
+                }
+                None => self.error("Set your local files folder first (:local <path>)"),
+            },
             Kind::Album | Kind::Playlist | Kind::Liked => {
                 // fetch its tracks, queue them all
                 let Some(api) = self.api.clone() else { return };
@@ -1327,11 +1693,18 @@ impl App {
     // ------------------------------------------------------------- setup --
 
     pub fn open_setup(&mut self) {
-        let mut fields: [Input; 3] = Default::default();
+        let mut fields: [Input; SETUP_FIELDS] = Default::default();
         fields[0].set(self.cfg.client_id.as_deref().unwrap_or(""));
         fields[1].set(self.cfg.soloist.api_key.as_deref().unwrap_or(""));
         fields[2].set(self.cfg.soloist.device_name.as_deref().unwrap_or("str"));
-        let focus = if fields[0].text.is_empty() { 0 } else if fields[1].text.is_empty() { 1 } else { 3 };
+        fields[3].set(self.cfg.local_files.as_deref().unwrap_or(""));
+        let focus = if fields[0].text.is_empty() {
+            0
+        } else if fields[1].text.is_empty() {
+            1
+        } else {
+            SETUP_SAVE
+        };
         self.help = false;
         self.mode = Mode::Normal;
         self.setup = Some(Setup { fields, focus, stage: SetupStage::Editing, reveal: false });
@@ -1348,7 +1721,7 @@ impl App {
         }
         if let Some(s) = self.setup.as_mut() {
             s.stage = SetupStage::LoggingIn(None);
-            s.focus = 3;
+            s.focus = SETUP_SAVE;
         }
         // a previous attempt may still hold the callback port
         if let Some(t) = self.login_task.take() {
@@ -1376,6 +1749,7 @@ impl App {
             (None, "client_id", opt(&vals[0])),
             (Some("soloist"), "api_key", opt(&vals[1])),
             (Some("soloist"), "device_name", opt(&vals[2])),
+            (None, "local_files", opt(&vals[3])),
         ])
         .and_then(|_| Config::load());
         let new = match res {
@@ -1388,7 +1762,11 @@ impl App {
             }
         };
         let client_changed = new.client_id != self.cfg.client_id;
+        let local_changed = new.local_files != self.cfg.local_files;
         self.cfg = Arc::new(new);
+        if local_changed {
+            self.scan_local();
+        }
 
         self.info(format!("saved to {}", crate::config::display_path()));
 
@@ -1413,7 +1791,7 @@ impl App {
         if self.soloist_child.is_some() {
             return;
         }
-        match soloist::maybe_spawn(&self.cfg) {
+        match soloist::maybe_spawn(&self.cfg, self.volume_to_save()) {
             Ok(soloist::Spawn::NotNeeded) => {}
             Ok(soloist::Spawn::Started(child)) => {
                 self.info("starting soloist…");
@@ -1518,10 +1896,12 @@ impl App {
         let Some(s) = self.setup.as_mut() else { return };
         match k.code {
             KeyCode::Esc => self.close_setup(),
-            KeyCode::Tab | KeyCode::Down => s.focus = (s.focus + 1) % 5,
-            KeyCode::BackTab | KeyCode::Up => s.focus = (s.focus + 4) % 5,
-            KeyCode::Left | KeyCode::Right if s.focus >= 3 => s.focus = if s.focus == 3 { 4 } else { 3 },
-            KeyCode::Enter if s.focus == 4 => self.close_setup(),
+            KeyCode::Tab | KeyCode::Down => s.focus = (s.focus + 1) % (SETUP_CANCEL + 1),
+            KeyCode::BackTab | KeyCode::Up => s.focus = (s.focus + SETUP_CANCEL) % (SETUP_CANCEL + 1),
+            KeyCode::Left | KeyCode::Right if s.focus >= SETUP_SAVE => {
+                s.focus = if s.focus == SETUP_SAVE { SETUP_CANCEL } else { SETUP_SAVE }
+            }
+            KeyCode::Enter if s.focus == SETUP_CANCEL => self.close_setup(),
             KeyCode::Enter => self.save_setup(),
             KeyCode::Char('r') if ctrl => s.reveal = !s.reveal,
             KeyCode::Char('o') if ctrl => {
@@ -1529,7 +1909,7 @@ impl App {
                     crate::auth::open_browser(u);
                 }
             }
-            _ if s.focus < 3
+            _ if s.focus < SETUP_FIELDS
                 && s.fields[s.focus].edit(&k)
                 && !matches!(s.stage, SetupStage::LoggingIn(_)) =>
             {
@@ -1541,11 +1921,11 @@ impl App {
 
     fn paste_setup(&mut self, text: &str) {
         let Some(s) = self.setup.as_mut() else { return };
-        if s.focus >= 3 {
+        if s.focus >= SETUP_FIELDS {
             s.focus = 0;
         }
         // credentials never contain whitespace; paste often brings a newline
-        let clean: String = if s.focus == 2 {
+        let clean: String = if s.focus >= 2 {
             text.trim().chars().filter(|c| !c.is_control()).collect()
         } else {
             text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect()
@@ -1575,10 +1955,56 @@ impl App {
                 self.player.down_reason = r;
                 self.restore_queue_start();
                 self.refresh_queue_views();
+                // the Soloist str started earlier may be gone: start a new one
+                if self.soloist_child.is_none() && !self.soloist_stopped {
+                    self.ensure_soloist();
+                }
             }
             Msg::Soloist(soloist::Event::ControlError(e)) => self.error(e),
-            Msg::Soloist(soloist::Event::Msg(v)) => self.on_player_event(v),
+            Msg::Soloist(soloist::Event::Msg(v)) => {
+                if let Some(now) = &self.local_now
+                    && matches!(
+                        v["type"].as_str(),
+                        Some("playback_state" | "track_changed" | "playback_changed" | "position_sync" | "context_changed")
+                    )
+                {
+                    // Soloist sits paused while a local file plays. It only
+                    // takes over when something starts playing on it again
+                    // (say, picked in a Spotify app).
+                    let takeover = v["status"] == "playing" && now.since.elapsed() > Duration::from_secs(2);
+                    if !takeover {
+                        return;
+                    }
+                    self.stop_local();
+                    self.send("get_state", Value::Null);
+                }
+                self.on_player_event(v)
+            }
+            Msg::LocalScanned(result) => match result {
+                Ok(lib) => {
+                    let n = lib.tracks.len();
+                    // lists already on screen get their local songs' covers too
+                    for view in &mut self.views {
+                        lib.add_covers(&mut view.items);
+                    }
+                    if let Some(context) = &mut self.context {
+                        lib.add_covers(&mut context.tracks);
+                    }
+                    lib.add_covers(&mut self.queued);
+                    self.local = Some(lib);
+                    self.refresh_local_views();
+                    self.refresh_queue_views();
+                    self.info(format!("Local files: {n} songs"));
+                }
+                Err(e) => {
+                    self.local = None;
+                    self.refresh_local_views();
+                    self.error(format!("Local files: {e}"));
+                }
+            },
+            Msg::Local(event) => self.on_local_event(event),
             Msg::Page { view, offset, result } => {
+                let local = self.local.clone();
                 let is_top = self.views.last().is_some_and(|v| v.id == view);
                 let Some(v) = self.view_by_id(view) else { return };
                 v.loading = false;
@@ -1591,7 +2017,10 @@ impl App {
                         }
                     }
                     Ok(p) => {
-                        let p = *p;
+                        let mut p = *p;
+                        if let Some(lib) = &local {
+                            lib.add_covers(&mut p.items);
+                        }
                         if v.source == Source::Home {
                             v.next = p.next;
                             if offset == 0 {
@@ -1689,7 +2118,10 @@ impl App {
             Msg::Lyrics { uri, state } => {
                 self.lyrics.insert(uri, state);
             }
-            Msg::Queued { items, name, revision } => {
+            Msg::Queued { mut items, name, revision } => {
+                if let Some(lib) = &self.local {
+                    lib.add_covers(&mut items);
+                }
                 if revision != self.queue_revision {
                     return;
                 }
@@ -1701,7 +2133,10 @@ impl App {
                     self.refresh_queue_views();
                 }
             }
-            Msg::ContextPage { context, result } => {
+            Msg::ContextPage { context, mut result } => {
+                if let (Some(lib), Ok(page)) = (&self.local, &mut result) {
+                    lib.add_covers(&mut page.items);
+                }
                 let shuffle = self.shuffle_enabled();
                 let Some(active) = self.context.as_mut().filter(|active| active.id == context) else {
                     return;
@@ -1740,7 +2175,9 @@ impl App {
     #[cfg(target_os = "macos")]
     fn on_media_action(&mut self, action: crate::now_playing::Action) {
         use crate::now_playing::Action;
-        if !self.player.connected || !self.player.logged_in || !self.player.active {
+        if self.local_now.is_none()
+            && (!self.player.connected || !self.player.logged_in || !self.player.active)
+        {
             return;
         }
         match action {
@@ -1782,11 +2219,20 @@ impl App {
         });
         let duration = self.player.duration();
         let was_playing = self.player.playing();
-        let finishing =
-            was_playing && duration > 0 && self.player.position().saturating_add(350) >= duration;
+        // Soloist often moves on a few seconds before our estimate of the
+        // song's end, so "finishing" is generous.
+        let finishing = was_playing
+            && duration > 0
+            && self.player.position().saturating_add(SONG_END_SLACK_MS) >= duration;
+        // The song Soloist would play next on its own (usually autoplay).
+        let soloist_next = self.player.queue.first().map(|i| i.uri.clone());
         let was_starting = self.queue_start.is_some();
         match self.player.apply(&event) {
             Change::LoggedIn => {
+                if let Some(v) = self.restore_volume.take() {
+                    self.player.volume = v;
+                    self.send("set_volume", json!({ "volume": v }));
+                }
                 self.send("get_state", Value::Null);
                 self.send("get_queue", json!({ "limit": 0 }));
             }
@@ -1862,8 +2308,13 @@ impl App {
             && !self.player.playing()
             && duration > 0
             && self.player.position() >= duration;
-        if ((finishing
-            && (track_changed || matches!(self.player.status.as_str(), "idle" | "stopped")))
+        // Soloist moved on by itself: the song ended, or it skipped to its own
+        // next pick. Either way str's queue/playlist decides what comes next.
+        let soloist_advanced = kind == "track_changed"
+            && track_changed
+            && (finishing || next_uri.is_some_and(|uri| soloist_next.as_deref() == Some(uri)));
+        if (soloist_advanced
+            || (finishing && matches!(self.player.status.as_str(), "idle" | "stopped"))
             || reached_end)
             && !was_starting
             && !manually_changed
@@ -1930,9 +2381,8 @@ impl App {
                     || self.player.repeat == Repeat::Context
             }))
             && !self.queue_retry_blocked
-            && self.player.connected
-            && self.player.logged_in
-            && self.player.active
+            && (self.local_now.is_some()
+                || (self.player.connected && self.player.logged_in && self.player.active))
             && self.player.repeat != Repeat::Track
     }
 
@@ -1971,7 +2421,8 @@ impl App {
             self.send("get_state", Value::Null);
         }
         let duration = self.player.duration();
-        if self.can_auto_advance()
+        if self.local_now.is_none()
+            && self.can_auto_advance()
             && self
                 .manual_advance
                 .as_ref()
@@ -2217,6 +2668,14 @@ impl App {
             return;
         }
         let (http, tx) = (self.http.clone(), self.tx.clone());
+        if let Some(path) = url.strip_prefix(crate::local::ART_PREFIX) {
+            let path = std::path::PathBuf::from(path);
+            tokio::task::spawn_blocking(move || {
+                let img = crate::local::art(&path).map(|i| i.thumbnail(320, 320));
+                let _ = tx.send(Msg::Image { url, img });
+            });
+            return;
+        }
         tokio::spawn(async move {
             let bytes = match http.get(&url).send().await {
                 Ok(r) if r.status().is_success() => r.bytes().await.ok(),
@@ -2272,6 +2731,20 @@ impl App {
 
     fn key_normal(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if !ctrl && (k.code == KeyCode::Char('f') || (self.fullscreen && k.code == KeyCode::Esc)) {
+            self.fullscreen = !self.fullscreen && k.code != KeyCode::Esc;
+            return;
+        }
+        if self.fullscreen {
+            match k.code {
+                // typing needs the input line: show it again
+                KeyCode::Char(':' | '/' | 'i') => self.fullscreen = false,
+                // playback keys keep working; list keys would act on a list you can't see
+                KeyCode::Char(' ' | 'n' | 'p' | 's' | 'r' | '+' | '=' | '-' | '_' | 'm' | ']' | '[' | '.' | ',' | '?' | 'q') => {}
+                _ if ctrl => {}
+                _ => return,
+            }
+        }
         let g = std::mem::take(&mut self.pending_g);
         // playlists page: move around the cover grid, ⏎ opens one
         if self.view().source == Source::Home && !ctrl {
@@ -2369,6 +2842,8 @@ impl App {
             KeyCode::Char('m') => match self.muted_from.take() {
                 Some(v) => self.volume(v as i32),
                 None => {
+                    // muted_from is what gets saved, so quitting muted
+                    // doesn't start the next session silent
                     self.muted_from = Some(self.player.volume);
                     self.volume(0);
                 }
@@ -2428,9 +2903,16 @@ impl App {
             "" => {}
             "q" | "quit" | "q!" | "qa" | "wq" | "x" => self.quit = true,
             "stop" => match soloist::stop(&self.cfg) {
-                Ok(()) => self.info("stopped soloist"),
+                Ok(()) => {
+                    self.soloist_stopped = true;
+                    self.info("stopped soloist — :start runs it again");
+                }
                 Err(e) => self.error(format!("{e:#}")),
             },
+            "start" => {
+                self.soloist_stopped = false;
+                self.ensure_soloist();
+            }
             "play" | "pl" if !arg.is_empty() => {
                 self.play_uri(arg);
             }
@@ -2478,6 +2960,8 @@ impl App {
             "pin" => self.pin_playlist(None),
             "unpin" => self.pin_playlist(Some(false)),
             "sort" => self.sort_playlists(arg),
+            "local" => self.set_local_folder(arg),
+            "full" | "fullscreen" | "fs" => self.fullscreen = !self.fullscreen,
             "add" => self.enqueue_selected(),
             "home" | "lib" | "library" | "playlists" | "lists" => self.go_home_clear(),
             "open" => self.open_now_playing(),
@@ -2612,6 +3096,35 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// An item in the shape Soloist sends (what [`soloist::entity`] reads back).
+fn soloist_envelope(item: &Item) -> Value {
+    let creators: Vec<Value> = item
+        .sub
+        .split(", ")
+        .filter(|name| !name.is_empty())
+        .map(|name| json!({ "decorations": { "identity": { "name": name } } }))
+        .collect();
+    let cover: Vec<Value> = item
+        .image
+        .iter()
+        .map(|url| json!({ "size": "large", "url": url }))
+        .collect();
+    json!({
+        "uri": item.uri,
+        "entity_type": "track",
+        "decorations": {
+            "identity": { "name": item.name },
+            "creators": creators,
+            "parent": {
+                "uri": item.album_uri.clone().unwrap_or_default(),
+                "decorations": { "identity": { "name": item.extra } },
+            },
+            "playback": { "duration_ms": item.duration_ms },
+            "visual_identity": { "cover": cover },
+        },
+    })
 }
 
 #[cfg(test)]
@@ -2891,6 +3404,254 @@ mod tests {
             commands.try_recv().unwrap(),
             soloist::Request::Send(skip) if skip == soloist::command("skip_next", Value::Null)
         ));
+    }
+
+    /// A playlist of four songs with the first one playing `left_ms` before its
+    /// end, and Soloist planning to play an autoplay pick next.
+    fn playing_playlist(left_ms: u64) -> (App, UnboundedReceiver<soloist::Request>) {
+        let (mut app, mut commands) = connected_app();
+        let mut view = app.new_view("Playlist", Source::Playlist("test".into()));
+        view.items = (0..4)
+            .map(|i| Item::new(Kind::Track, format!("spotify:track:{i}"), format!("Song {i}")))
+            .collect();
+        app.push(view);
+        app.select(0);
+        app.activate();
+        let _ = commands.try_recv().expect("play the first song");
+        app.manual_advance = None;
+        app.on_player_event(json!({
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:0", "entity_type": "track"}
+        }));
+        let item = app.player.item.as_mut().unwrap();
+        item.duration_ms = Some(221_000);
+        app.player.status = "playing".into();
+        app.player.pos_ms = 221_000 - left_ms;
+        app.player.pos_ts = crate::model::now_ms();
+        app.player.speed = 1.0;
+        app.player.queue = vec![Item::new(Kind::Track, "spotify:track:autoplay", "Autoplay")];
+        app.open_queue();
+        while commands.try_recv().is_ok() {} // get_queue
+        (app, commands)
+    }
+
+    fn queue_uris(app: &App) -> Vec<String> {
+        app.view().items.iter().map(|i| i.uri.clone()).collect()
+    }
+
+    #[test]
+    fn soloist_moving_on_by_itself_keeps_the_playlist_queue() {
+        // Seen live: Soloist switched to its autoplay pick while str still
+        // thought 90 seconds were left.
+        let (mut app, mut commands) = playing_playlist(90_000);
+        app.on_player_event(json!({
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:autoplay", "entity_type": "track"}
+        }));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            soloist::Request::Send(play) if play == soloist::command("play", json!({"uri": "spotify:track:1"}))
+        ));
+        app.on_player_event(json!({
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:1", "entity_type": "track"}
+        }));
+        assert_eq!(queue_uris(&app), ["spotify:track:2", "spotify:track:3"]);
+    }
+
+    #[test]
+    fn a_song_ending_early_moves_to_the_next_playlist_song() {
+        let (mut app, mut commands) = playing_playlist(4_000);
+        app.player.queue.clear();
+        app.on_player_event(json!({
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:elsewhere", "entity_type": "track"}
+        }));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            soloist::Request::Send(play) if play == soloist::command("play", json!({"uri": "spotify:track:1"}))
+        ));
+    }
+
+    #[test]
+    fn picking_another_song_elsewhere_still_leaves_the_playlist() {
+        let (mut app, mut commands) = playing_playlist(90_000);
+        app.on_player_event(json!({
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:elsewhere", "entity_type": "track"}
+        }));
+        assert!(commands.try_recv().is_err());
+        assert!(app.context.is_none());
+        assert_eq!(queue_uris(&app), ["spotify:track:autoplay"]);
+    }
+
+    /// A playlist with a Spotify song, a local song that's in the folder, one
+    /// that isn't, and another Spotify song.
+    fn playlist_with_local_songs() -> (App, UnboundedReceiver<soloist::Request>) {
+        let (mut app, commands) = connected_app();
+        app.local = Some(Arc::new(crate::local::Library::new(vec![crate::local::Track {
+            path: "/music/James Blake - Through The High Wire.mp3".into(),
+            title: "Through The High Wire".into(),
+            artist: "James Blake".into(),
+            album: "Trying Times".into(),
+            duration_ms: Some(222_000),
+            has_art: false,
+        }])));
+        let mut view = app.new_view("Playlist", Source::Playlist("test".into()));
+        view.items = vec![
+            Item::new(Kind::Track, "spotify:track:0", "Song 0"),
+            Item::new(Kind::Track, LOCAL_URI, "Through The High Wire"),
+            Item::new(Kind::Track, "spotify:local:Nobody::Missing:100", "Missing"),
+            Item::new(Kind::Track, "spotify:track:3", "Song 3"),
+        ];
+        app.push(view);
+        (app, commands)
+    }
+
+    const LOCAL_URI: &str = "spotify:local:James+Blake:Trying+Times:Through+The+High+Wire:222";
+
+    fn local_id(app: &App) -> u64 {
+        app.local_now.as_ref().expect("playing a local file").id
+    }
+
+    #[test]
+    fn playlist_local_songs_play_from_the_folder_and_continue_the_playlist() {
+        let (mut app, mut commands) = playlist_with_local_songs();
+        app.select(1);
+        app.activate();
+        // nothing for Soloist: str plays the file
+        assert!(commands.try_recv().is_err());
+        let id = local_id(&app);
+        app.on_local_event(crate::local::Event::Started { id, duration_ms: None });
+        let item = app.player.item.clone().unwrap();
+        assert_eq!(item.uri, LOCAL_URI);
+        assert_eq!((item.sub.as_str(), item.duration_ms), ("James Blake", Some(222_000)));
+        assert!(app.player.playing());
+        app.open_queue();
+        while commands.try_recv().is_ok() {} // get_queue
+        assert_eq!(app.view().items[0].uri, "spotify:local:Nobody::Missing:100");
+
+        // the file ends: the missing local song is skipped
+        app.on_local_event(crate::local::Event::Ended { id });
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            soloist::Request::Send(play) if play == soloist::command("play", json!({"uri": "spotify:track:3"}))
+        ));
+        app.on_player_event(json!({
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:3", "entity_type": "track"}
+        }));
+        assert!(app.local_now.is_none());
+        assert_eq!(app.history.previous.last().map(|i| i.uri.as_str()), Some(LOCAL_URI));
+    }
+
+    #[test]
+    fn playlist_pages_show_local_songs_with_their_files_covers() {
+        let (mut app, _commands) = connected_app();
+        app.local = Some(Arc::new(crate::local::Library::new(vec![crate::local::Track {
+            path: "/music/song.mp3".into(),
+            title: "Through The High Wire".into(),
+            artist: "James Blake".into(),
+            album: String::new(),
+            duration_ms: Some(222_000),
+            has_art: true,
+        }])));
+        let view = app.new_view("Playlist", Source::Playlist("test".into()));
+        let id = view.id;
+        app.views.push(view);
+        let page = Page {
+            items: vec![Item::new(Kind::Track, LOCAL_URI, "Through The High Wire")],
+            ..Page::default()
+        };
+        app.on_msg(Msg::Page { view: id, offset: 0, result: Ok(Box::new(page)) });
+        assert_eq!(app.view().items[0].image.as_deref(), Some("local-art:/music/song.mp3"));
+    }
+
+    #[test]
+    fn the_saved_volume_starts_at_100_and_reaches_soloist_on_login() {
+        let (mut app, mut commands) = connected_app();
+        app.player.logged_in = false;
+        assert_eq!(app.player.volume, 100);
+        // Soloist reports its own volume before logging in
+        app.on_player_event(json!({"type": "volume_changed", "volume": 40}));
+        assert_eq!(app.volume_to_save(), 100);
+        app.on_player_event(json!({"type": "auth_state", "logged_in": true, "is_active": true}));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            soloist::Request::Send(v) if v == soloist::command("set_volume", json!({"volume": 100}))
+        ));
+        assert_eq!(app.player.volume, 100);
+
+        // changed elsewhere (say, from a phone): that's what gets saved now
+        app.on_player_event(json!({"type": "volume_changed", "volume": 55}));
+        assert_eq!(app.volume_to_save(), 55);
+        // muted: the volume from before muting is kept
+        app.on_key(KeyEvent::from(KeyCode::Char('m')));
+        assert_eq!((app.player.volume, app.volume_to_save()), (0, 55));
+    }
+
+    #[test]
+    fn f_toggles_fullscreen_and_esc_leaves_it() {
+        let (mut app, _commands) = connected_app();
+        app.on_key(KeyEvent::from(KeyCode::Char('f')));
+        assert!(app.fullscreen);
+        app.on_key(KeyEvent::from(KeyCode::Char('f')));
+        assert!(!app.fullscreen);
+        app.on_key(KeyEvent::from(KeyCode::Char('f')));
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.fullscreen);
+        // Esc outside fullscreen keeps its old job
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.fullscreen);
+
+        // in fullscreen, list keys don't touch the hidden list; typing leaves it
+        let mut view = app.new_view("Playlist", Source::Playlist("test".into()));
+        view.items = vec![Item::new(Kind::Track, "spotify:track:0", "Song 0"); 3];
+        app.push(view);
+        app.on_key(KeyEvent::from(KeyCode::Char('f')));
+        app.on_key(KeyEvent::from(KeyCode::Char('j')));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.view().sel, 0);
+        assert!(app.player.item.is_none() && app.queue_start.is_none() && app.manual_advance.is_none());
+        app.on_key(KeyEvent::from(KeyCode::Char('/')));
+        assert!(!app.fullscreen);
+        assert!(app.mode == Mode::Search);
+    }
+
+    #[test]
+    fn soloist_events_wait_while_a_local_file_plays() {
+        let (mut app, mut commands) = playlist_with_local_songs();
+        app.player.status = "playing".into();
+        app.select(1);
+        app.activate();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            soloist::Request::Send(pause) if pause == soloist::command("pause", Value::Null)
+        ));
+        let id = local_id(&app);
+        app.on_local_event(crate::local::Event::Started { id, duration_ms: None });
+        app.on_msg(Msg::Soloist(soloist::Event::Msg(json!({
+            "type": "playback_changed",
+            "status": "paused"
+        }))));
+        assert!(app.player.playing());
+        assert_eq!(app.player.item.as_ref().unwrap().uri, LOCAL_URI);
+
+        // pause and seek go to the local player, not Soloist
+        app.toggle();
+        app.seek(10_000);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn unmatched_local_songs_say_why_they_dont_play() {
+        let (mut app, mut commands) = playlist_with_local_songs();
+        app.select(2);
+        app.activate();
+        assert!(commands.try_recv().is_err());
+        assert!(app.local_now.is_none());
+        let (msg, is_error, _) = app.msg.clone().unwrap();
+        assert!(is_error && msg.contains("isn’t in your local files folder"), "{msg}");
     }
 
     #[test]
