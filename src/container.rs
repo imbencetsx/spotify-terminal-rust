@@ -336,7 +336,7 @@ exit $s
 /// The command that runs `bin` (a Linux soloist) in a container, like
 /// `soloist -n <name> -k <key> --ws …`. Soloist writes `ws.addr`/`ws.port`
 /// into `data_dir` as usual, so str finds it the same way.
-pub fn command(bin: &Path, name: &str, key: &str, data_dir: &Path) -> Result<tokio::process::Command> {
+pub fn command(bin: &Path, name: &str, key: &str, volume: u8, data_dir: &Path) -> Result<tokio::process::Command> {
     let cli = cli()?;
     let pulse = ensure_audio(&cli)?;
     std::fs::create_dir_all(data_dir)
@@ -376,7 +376,9 @@ pub fn command(bin: &Path, name: &str, key: &str, data_dir: &Path) -> Result<tok
         .arg(IMAGE)
         .args(["/bin/sh", "-c", r#"exec "$0" -k "$STR_SOLOIST_KEY" "$@""#])
         .arg(exe)
-        .args(["-n", name, "-D", "/data", "--ws"])
+        .args(["-n", name, "-D", "/data", "-i"])
+        .arg(volume.min(100).to_string())
+        .arg("--ws")
         .arg(format!("0.0.0.0:{ws}"))
         .env("STR_SOLOIST_KEY", key);
     STARTED.store(true, Ordering::Relaxed);

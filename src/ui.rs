@@ -1,7 +1,7 @@
 //! Rendering. Everything is drawn from `App` each frame; clickable regions are
 //! recorded into `app.hits` as we go.
 
-use crate::app::{App, Hit, Mode, SETUP_LABELS, Setup, SetupStage, Thumbnail, View};
+use crate::app::{App, Hit, Mode, SETUP_CANCEL, SETUP_FIELDS, SETUP_LABELS, SETUP_SAVE, Setup, SetupStage, Thumbnail, View};
 use crate::art::BgMode as ArtBg;
 use crate::lyrics;
 use crate::model::{Item, Kind, Source, fmt_ms, parse_query};
@@ -62,6 +62,7 @@ fn tag_color(k: Kind) -> Color {
         Kind::Artist => YELLOW,
         Kind::Playlist => accent(),
         Kind::Liked => Color::Rgb(255, 110, 160),
+        Kind::LocalFiles => Color::Rgb(120, 200, 150),
     }
 }
 
@@ -107,6 +108,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     set_accent(app.accent);
     let area = f.area();
     f.render_widget(Block::new().style(Style::new().bg(BG).fg(FG)), area);
+    if app.fullscreen && area.width >= 40 && area.height >= 12 {
+        fullscreen(f, app, area);
+        if app.help {
+            help(f, area);
+        }
+        if app.setup.is_some() {
+            setup(f, app, area);
+        }
+        return;
+    }
     let [main, _, composer_r, footer_r] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
@@ -389,6 +400,161 @@ fn player(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
             controls(f, app, row(y + 2), &pal);
         } else {
             controls(f, app, row(y + 1), &pal);
+        }
+    }
+}
+
+// --------------------------------------------------------- fullscreen ----
+
+/// `f`: nothing but the player over the blurred cover. Cover, progress and
+/// song on the left, the lyrics following along on the right.
+fn fullscreen(f: &mut Frame, app: &mut App, area: Rect) {
+    let pal = backdrop(f, app, area);
+    let inner = area.inner(Margin::new(4, 1));
+    // lyrics only take a column once there are some to show
+    let lyrics = inner.width >= 80 && app.current_lyrics().is_some_and(|l| !l.lines.is_empty());
+    let (left, right) = if lyrics {
+        let lw = inner.width * 44 / 100;
+        let gap = 6;
+        (
+            Rect::new(inner.x, inner.y, lw, inner.height),
+            Some(Rect::new(inner.x + lw + gap, inner.y, inner.width.saturating_sub(lw + gap), inner.height)),
+        )
+    } else {
+        (inner, None)
+    };
+
+    // cover, then times / bar / title / artist — album / gap / controls
+    const BELOW: u16 = 7;
+    // about two thirds of the height, with room around it
+    let max_h = (inner.height * 64 / 100).min(inner.height.saturating_sub(BELOW + 3));
+    let (cw, ch) = square(app, (left.width * 3 / 4).min(120), max_h);
+    let block_h = if ch >= 4 { ch + 1 + BELOW } else { BELOW };
+    let top = inner.y + inner.height.saturating_sub(block_h) / 2;
+    let center_x = left.x + left.width / 2;
+    let mut y = top;
+    if ch >= 4 {
+        let r = Rect::new(center_x - cw / 2, y, cw, ch);
+        cover(f, app, r, 0);
+        pal.shadow(f, r, area);
+        y += ch + 1;
+    }
+    let col_w = cw.max(36).min(left.width);
+    let col = |y: u16| Rect::new(center_x - col_w / 2, y, col_w, 1);
+    let width = col_w as usize;
+
+    // times above a thin bar, like Apple Music
+    let p = &app.player;
+    let (pos, dur) = (p.position(), p.duration());
+    let elapsed = fmt_ms(pos);
+    let left_time = if dur > 0 { format!("-{}", fmt_ms(dur.saturating_sub(pos))) } else { "-:--".into() };
+    f.render_widget(Line::styled(elapsed, Style::new().fg(pal.dim(y))), col(y));
+    f.render_widget(
+        Line::styled(left_time, Style::new().fg(pal.dim(y))).alignment(Alignment::Right),
+        col(y),
+    );
+    let bar = col(y + 1);
+    let filled = if dur > 0 { (bar.width as f64 * pos as f64 / dur as f64).round() as u16 } else { 0 }.min(bar.width);
+    f.render_widget(
+        Line::from(vec![
+            Span::styled("━".repeat(filled as usize), Style::new().fg(pal.text(bar.y))),
+            Span::styled("━".repeat((bar.width - filled) as usize), Style::new().fg(pal.faint(bar.y))),
+        ]),
+        bar,
+    );
+    app.hits.push((bar, Hit::Progress));
+
+    let (title, by) = match &p.item {
+        Some(it) if it.extra.is_empty() => (it.name.clone(), it.sub.clone()),
+        Some(it) => (it.name.clone(), format!("{} — {}", it.sub, it.extra)),
+        None => ("nothing playing".into(), "press f to go back".into()),
+    };
+    let center = |l: Line<'static>| l.alignment(Alignment::Center);
+    f.render_widget(center(Line::styled(trunc(&title, width), Style::new().fg(pal.text(y + 2)).bold())), col(y + 2));
+    f.render_widget(center(Line::styled(trunc(&by, width), Style::new().fg(pal.muted(y + 3)))), col(y + 3));
+    controls(f, app, col(y + 5), &pal);
+
+    if let Some(mut r) = right {
+        if ch >= 4 {
+            r.y = top;
+            r.height = ch;
+        }
+        fullscreen_lyrics(f, app, r, &pal);
+    }
+
+    // messages bottom left, the way out bottom right
+    let bottom = area.bottom() - 1;
+    let hint = "f  exit fullscreen";
+    let hint_w = sw(hint);
+    span_at(f, area.right().saturating_sub(hint_w + 2), bottom, Span::styled(hint, Style::new().fg(pal.dim(bottom))));
+    if let Some((msg, err, _)) = &app.msg {
+        let style = Style::new().fg(if *err { RED } else { pal.muted(bottom) });
+        let w = area.width.saturating_sub(hint_w + 6) as usize;
+        span_at(f, area.x + 2, bottom, Span::styled(trunc(msg, w), style));
+    }
+}
+
+/// Synced lyrics with the current line bright and the next ones fading out.
+/// Unsynced lyrics are listed from the top.
+fn fullscreen_lyrics(f: &mut Frame, app: &App, area: Rect, pal: &Pal) {
+    let Some(lyrics) = app.current_lyrics() else { return };
+    let width = area.width.min(64);
+    let lines: Vec<(usize, &str)> = lyrics
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.text.trim().is_empty())
+        .map(|(i, l)| (i, l.text.as_str()))
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    let para = |text: &str| Paragraph::new(text.to_string()).wrap(Wrap { trim: true });
+    let rows = |text: &str| para(text).line_count(width).max(1) as u16;
+    let current = lyrics.synced.then(|| lyrics.current(app.player.position())).flatten();
+    // the shown line at or before the current one (the current one may be blank)
+    let at = current.map_or(0, |c| lines.iter().rposition(|(i, _)| *i <= c).unwrap_or(0));
+    let started = current.is_some_and(|c| lines.iter().any(|(i, _)| *i <= c));
+    let anchor = if lyrics.synced { area.y + area.height * 2 / 5 } else { area.y };
+
+    let mut draw = |y: u16, text: &str, style: Style| {
+        let h = rows(text).min(area.bottom().saturating_sub(y));
+        if h > 0 && y >= area.y {
+            f.render_widget(para(text).style(style), Rect::new(area.x, y, width, h));
+        }
+    };
+    let fade_at = |y: u16, max_dist: u16| -> f32 {
+        let t = (y.abs_diff(anchor) as f32 / max_dist.max(1) as f32).clamp(0.0, 1.0);
+        0.64 - 0.50 * t
+    };
+    // current and following lines, one blank row apart
+    let mut y = anchor;
+    for (n, (_, text)) in lines[at..].iter().enumerate() {
+        if y >= area.bottom() {
+            break;
+        }
+        let style = if n == 0 && started {
+            Style::new().fg(pal.text(y)).bold()
+        } else if lyrics.synced {
+            let fade = fade_at(y, area.bottom().saturating_sub(anchor));
+            Style::new().fg(pal.fg(y, fade, MUTED)).bold()
+        } else {
+            Style::new().fg(pal.fg(y, 0.62, MUTED)).bold()
+        };
+        draw(y, text, style);
+        y += rows(text) + 1;
+    }
+    // earlier lines above, gradually fading toward the top edge
+    if lyrics.synced {
+        let mut y = anchor;
+        for (_, text) in lines[..at].iter().rev() {
+            let h = rows(text) + 1;
+            if y < area.y + h {
+                break;
+            }
+            y -= h;
+            let fade = fade_at(y, anchor.saturating_sub(area.y));
+            draw(y, text, Style::new().fg(pal.fg(y, fade, DIM)).bold());
         }
     }
 }
@@ -803,6 +969,8 @@ fn header_block(f: &mut Frame, app: &mut App, r: Rect, h: &Item) -> u16 {
     let cr = Rect::new(r.x, r.y, cw, ch);
     if h.kind == Kind::Liked {
         liked_cover(f, cr);
+    } else if h.kind == Kind::LocalFiles {
+        local_cover(f, cr);
     } else {
         cover(f, app, cr, 1);
     }
@@ -813,6 +981,7 @@ fn header_block(f: &mut Frame, app: &mut App, r: Rect, h: &Item) -> u16 {
         Kind::Playlist => "PLAYLIST",
         Kind::Artist => "ARTIST",
         Kind::Liked => "LIBRARY",
+        Kind::LocalFiles => "FOLDER",
         _ => "",
     };
     let at = |dy: u16| Rect::new(tx, r.y + dy, tw as u16, 1);
@@ -872,6 +1041,7 @@ fn kind_label(it: &Item) -> &'static str {
         Kind::Artist => "Artist",
         Kind::Playlist => "Playlist",
         Kind::Liked => "Library",
+        Kind::LocalFiles => "Folder",
     }
 }
 
@@ -879,6 +1049,10 @@ fn kind_label(it: &Item) -> &'static str {
 fn thumb(f: &mut Frame, app: &mut App, r: Rect, it: &Item) {
     if it.kind == Kind::Liked {
         liked_cover(f, r);
+        return;
+    }
+    if it.kind == Kind::LocalFiles {
+        local_cover(f, r);
         return;
     }
     let Some(url) = it.thumb.clone().or_else(|| it.image.clone()) else {
@@ -931,7 +1105,7 @@ fn rich_rows(f: &mut Frame, app: &mut App, body: Rect) {
     app.list_height = per;
     let with_scrolloff = app.pointer.is_none();
     let v = top(app);
-    let numbered = matches!(v.source, Source::Playlist(_) | Source::Liked | Source::Queue);
+    let numbered = matches!(v.source, Source::Playlist(_) | Source::Liked | Source::Local | Source::Queue);
     let is_search = matches!(v.source, Source::Search { .. });
     scroll_into_view(v, per, with_scrolloff);
     let (scroll, sel) = (v.scroll, v.sel);
@@ -1048,7 +1222,10 @@ fn plain_rows(f: &mut Frame, app: &mut App, body: Rect) {
         }
         return;
     }
-    let numbered = matches!(v.source, Source::Album(_) | Source::Playlist(_) | Source::Liked | Source::Queue);
+    let numbered = matches!(
+        v.source,
+        Source::Album(_) | Source::Playlist(_) | Source::Liked | Source::Local | Source::Queue
+    );
     scroll_into_view(v, h, with_scrolloff);
     let (scroll, sel) = (v.scroll, v.sel);
     let items: Vec<Item> = v.items.iter().skip(scroll).take(h).cloned().collect();
@@ -1182,6 +1359,7 @@ fn playlists_grid(f: &mut Frame, app: &mut App, area: Rect) {
         let cover_r = Rect::new(x, y, cw, cover_h);
         match (&it.image, it.kind) {
             (_, Kind::Liked) => liked_cover(f, cover_r),
+            (_, Kind::LocalFiles) => local_cover(f, cover_r),
             (Some(url), _) if app.uses_cover_bitmaps() => {
                 if !draw_cover_bitmap(f, app, cover_r, url) {
                     app.fetch_image(url.clone());
@@ -1208,7 +1386,19 @@ fn playlists_grid(f: &mut Frame, app: &mut App, area: Rect) {
             Line::from(vec![Span::styled(mark, mark_st), Span::styled(trunc(&it.name, name_w), name_st)]),
             Rect::new(x, y + cover_h, cw, 1),
         );
-        let sub = if it.extra.is_empty() { "Playlist" } else { &it.extra };
+        let sub_owned;
+        let sub = if it.kind == Kind::Album {
+            if it.sub.is_empty() {
+                "Album"
+            } else {
+                sub_owned = format!("Album · {}", it.sub);
+                &sub_owned
+            }
+        } else if it.extra.is_empty() {
+            "Playlist"
+        } else {
+            &it.extra
+        };
         let pin = if app.playlist_pinned(&it.uri) { "★ " } else { "" };
         f.render_widget(
             Line::from(vec![
@@ -1275,19 +1465,30 @@ fn empty_state(f: &mut Frame, app: &App, r: Rect, v: &EmptyInfo) -> Option<(Rect
 
 /// Liked Songs has no artwork: a purple→blue gradient with a heart.
 fn liked_cover(f: &mut Frame, r: Rect) {
+    gradient_cover(f, r, ((80.0, 40.0, 160.0), (40.0, 90.0, 150.0)), '♥');
+}
+
+/// Local Files: a green gradient with a note, like Spotify's.
+fn local_cover(f: &mut Frame, r: Rect) {
+    gradient_cover(f, r, ((40.0, 120.0, 80.0), (20.0, 70.0, 90.0)), '♫');
+}
+
+type Rgb = (f32, f32, f32);
+
+fn gradient_cover(f: &mut Frame, r: Rect, (from, to): (Rgb, Rgb), glyph: char) {
     let buf = f.buffer_mut();
     for dy in 0..r.height {
         for dx in 0..r.width {
             let t = (dx as f32 / r.width.max(1) as f32 + dy as f32 / r.height.max(1) as f32) / 2.0;
             let mix = |a: f32, b: f32| (a + (b - a) * t) as u8;
-            let c = Color::Rgb(mix(80.0, 40.0), mix(40.0, 90.0), mix(160.0, 150.0));
+            let c = Color::Rgb(mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2));
             if let Some(cell) = buf.cell_mut((r.x + dx, r.y + dy)) {
                 cell.set_char(' ').set_bg(c);
             }
         }
     }
     if let Some(cell) = buf.cell_mut((r.x + r.width / 2, r.y + r.height / 2)) {
-        cell.set_char('♥').set_fg(Color::White);
+        cell.set_char(glyph).set_fg(Color::White);
     }
 }
 
@@ -1429,7 +1630,7 @@ fn help(f: &mut Frame, area: Rect) {
         ("l  →", "open", "+  -   m", "volume   mute"),
         ("h  ←  ⌫", "back", "]  [", "seek ±10s"),
         ("o", "open playing album", "a", "add to queue"),
-        ("H   Tab", "playlists   queue", "P", "play this album / list"),
+        ("H   Tab", "library   queue", "P", "play this album / list"),
         ("K   J", "move queued song up/down", "L", "show / hide lyrics"),
         ("", "", "", ""),
         ("SEARCH", "", "COMMANDS", ""),
@@ -1438,11 +1639,13 @@ fn help(f: &mut Frame, area: Rect) {
         ("!p !r", "playlists  artists", ":play <uri>", ":queue  :home"),
         ("", "", ":clearqueue", "clear songs added to queue"),
         ("Tab", "cycle filter", ":stop", "stop soloist"),
-        (":pin", "pin / unpin playlist", ":sort", "cycle playlist order"),
+        (":pin", "pin / unpin item", ":sort", "cycle library order"),
         ("esc  ⏎", "leave search", ":q", "quit"),
         ("S", "setup / credentials", ":login", "reconnect Spotify"),
         ("A", "cycle cover style", ":art", "pixel / dots / image / softpixel"),
+        ("f", "fullscreen player", "", ""),
         ("", "", ":bg", "background: spin/still/off"),
+        ("", "", ":local <path>", "set local files folder"),
     ];
     let w = 76.min(area.width.saturating_sub(4));
     let h = (rows.len() as u16 + 8).min(area.height.saturating_sub(2));
@@ -1488,11 +1691,12 @@ fn setup(f: &mut Frame, app: &mut App, area: Rect) {
     let port = app.cfg.redirect_port();
     let spotify_ok = app.api.is_some();
     let soloist_ok = app.player.connected;
+    let local_songs = app.local_song_count();
     let installing = app.installing;
     let Some(st) = app.setup.as_ref() else { return };
 
     let w = 76.min(area.width.saturating_sub(2));
-    let h = 27.min(area.height);
+    let h = 30.min(area.height);
     let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
     f.render_widget(Block::new().style(Style::new().bg(CARD_BG)), r);
@@ -1572,15 +1776,23 @@ fn setup(f: &mut Frame, app: &mut App, area: Rect) {
     field(f, st, 1, row(13), &mut hits);
     field(f, st, 2, row(14), &mut hits);
 
+    // ---- local files
+    let local_state = match local_songs {
+        Some(n) => Span::styled(format!("● {n} songs"), Style::new().fg(accent())),
+        None => Span::styled("○ not set", Style::new().fg(DIM)),
+    };
+    section(f, 16, "Local files", "your music folder", local_state);
+    field(f, st, 3, row(17), &mut hits);
+
     // ---- buttons
-    let by = 16;
+    let by = 19;
     let (save_l, cancel_l) = (" ▶ save & connect ", " cancel ");
-    let save_st = if st.focus == 3 {
+    let save_st = if st.focus == SETUP_SAVE {
         Style::new().fg(on_accent()).bg(accent()).bold()
     } else {
         Style::new().fg(accent()).bg(Color::Rgb(34, 34, 34)).bold()
     };
-    let cancel_st = if st.focus == 4 {
+    let cancel_st = if st.focus == SETUP_CANCEL {
         Style::new().fg(Color::Rgb(0, 0, 0)).bg(MUTED)
     } else {
         Style::new().fg(MUTED).bg(Color::Rgb(34, 34, 34))
@@ -1620,8 +1832,8 @@ fn setup(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     // cursor in the focused field
-    if st.focus < 3 {
-        let y = [6u16, 13, 14][st.focus];
+    if st.focus < SETUP_FIELDS {
+        let y = [6u16, 13, 14, 17][st.focus];
         let (_, cur) = field_view(st, st.focus, field_width(inner.width));
         f.set_cursor_position(Position::new(inner.x + 16 + cur, inner.y + y));
     }
@@ -1667,7 +1879,7 @@ fn field(f: &mut Frame, st: &Setup, i: usize, r: Rect, hits: &mut Vec<(Rect, Hit
     f.render_widget(Block::new().style(Style::new().bg(bg)), bx);
     let (shown, _) = field_view(st, i, w);
     let content = if shown.is_empty() && !focused {
-        let ph = ["paste here", "only if str should start Soloist", "str"][i];
+        let ph = ["paste here", "only if str should start Soloist", "str", "optional, e.g. ~/Music"][i];
         Span::styled(ph, Style::new().fg(DIM).bg(bg))
     } else {
         Span::styled(shown, Style::new().fg(FG).bg(bg))

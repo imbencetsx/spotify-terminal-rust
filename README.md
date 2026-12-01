@@ -74,6 +74,7 @@ Press `/` and type. Results update live. Start the query with a prefix to filter
 | `⏎` | play | `n` `p` | next / previous |
 | `l` `h` | open / back | `s` `r` | shuffle / repeat |
 | `o` | open the playing album | `+` `-` `m` | volume / mute |
+| `f` | fullscreen player | `Esc` | leave fullscreen |
 | `a` | add to queue | `]` `[` | seek ±10s |
 | `Tab` | queue | `H` | library |
 | `K` `J` | move the selected queued song up or down | `Ctrl+C` | quit and stop playback |
@@ -83,6 +84,8 @@ Press `/` and type. Results update live. Start the query with a prefix to filter
 Commands work like vim: `:vol 50`, `:seek 1:23`, `:shuffle on`, `:repeat track`, `:play spotify:album:…`, `:q`.
 
 Click a cover tile to open it or a song to play it. In the queue, click to select and double-click to play. Click the progress bar to seek. Use the scroll wheel on the volume bar to change volume. The ⇄ ⏮ ⏸ ⏭ ↻ buttons are clickable.
+
+Volume starts at 100% and `str` remembers it between sessions, including changes made from another Spotify app. If you quit while muted, the next session starts at the volume from before the mute.
 
 Select a playlist or open it and type `:pin` to pin it to the top of the home grid. Pinned playlists show a star and are saved locally. Use `:pin` again or `:unpin` to remove a pin.
 
@@ -100,11 +103,23 @@ Click a track in an album, playlist, or Liked Songs to start there. The collecti
 
 Quitting the player stops a Soloist process it started. If you started Soloist separately, quitting pauses playback on that device and leaves the daemon running.
 
+### Fullscreen
+
+Press `f` (or type `:full`) for a fullscreen player with nothing else on screen: the cover, progress, song and controls over the blurred cover. If the song has lyrics and the terminal is at least about 90 columns wide, they follow along beside it, with the current line bright and the next lines fading out. Press `f` or `Esc` to go back. Playback keys (space, `n` `p`, seek, volume, shuffle, repeat) keep working, and `/` or `:` leave fullscreen so you can see what you type.
+
 ### Lyrics
 
 Press `L` or click **Lyrics** in the player. Synced lyrics highlight the current line and follow playback. Scroll or use `j` / `k` to read ahead. Click a timed line or press Enter to seek to it. Plain lyrics can be scrolled when synced lyrics are unavailable.
 
 The player loads lyrics automatically and previews the previous line, the current line, and the next two lines when synced lyrics are available. Lookups send the song’s title, artist, album, and duration to [LRCLIB](https://lrclib.net/docs). Set `lyrics = false` at the top level of your config to disable lookups.
+
+### Local files
+
+Like Spotify's Local Files, `str` can play music from a folder on your computer. Set the folder in setup (`S`), with `:local ~/Music/Local`, or as `local_files = "~/Music/Local"` at the top level of your config. **Local Files** then shows up next to Liked Songs on Home. Its songs play, queue and skip like any other song.
+
+Local songs inside your Spotify playlists play from that folder automatically. `str` matches each one to a file by title and artist, using the album and length to choose between similar songs. A local song with no matching file is skipped, as Spotify does. Add local songs to playlists in the Spotify app: Spotify doesn't let other apps do that.
+
+`str` plays these files itself, because Soloist can only play Spotify's catalogue. It reads MP3, M4A (AAC and Apple Lossless), FLAC, WAV, AIFF and Ogg Vorbis, with titles, artists, albums and covers from the files' tags. Files without tags are named after their file name (`Artist - Title.mp3`). After adding files to the folder, run `:local` with the same path again to rescan.
 
 ### macOS Now Playing
 
